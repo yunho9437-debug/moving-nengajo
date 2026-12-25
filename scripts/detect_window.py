@@ -26,8 +26,10 @@ from PIL import Image, ImageFilter
 from scipy import ndimage
 
 
-def _components(a, thr, rb):
+def _components(a, thr, rb, erode=0):
     mask = (a.min(axis=2) > thr) & ((a[:, :, 0] - a[:, :, 2]) < rb)
+    if erode:
+        mask = ndimage.binary_erosion(mask, iterations=erode)
     lab, n = ndimage.label(mask)
     if n == 0:
         return []
@@ -41,16 +43,39 @@ def _components(a, thr, rb):
     return out
 
 
+def _oversized(x0, x1, y0, y1, shape):
+    """A real photo window always leaves design margins; a 'window' spanning
+    >80% of the canvas in both dimensions is the window leaked into the
+    surrounding background of the same color (e.g. distressed borders)."""
+    H, W = shape[:2]
+    return (x1 - x0 + 1) > 0.8 * W and (y1 - y0 + 1) > 0.8 * H
+
+
 def detect_window(a):
     """a: int RGB array (H, W, 3). Returns (x0, y0, x1, y1, filled_mask)."""
     for thr, rb in ((236, 12), (222, 22), (210, 30)):
         comps = _components(a, thr, rb)
         for size, x0, x1, y0, y1, touches, label_id in comps:
-            if not touches and size > 0.05 * a.shape[0] * a.shape[1]:
+            if not touches and size > 0.05 * a.shape[0] * a.shape[1] and not _oversized(x0, x1, y0, y1, a.shape):
                 mask = (a.min(axis=2) > thr) & ((a[:, :, 0] - a[:, :, 2]) < rb)
                 lab, _ = ndimage.label(mask)
                 filled = ndimage.binary_fill_holes(lab == label_id)
                 return x0, y0, x1, y1, filled
+    # Erosion pass: a distressed (woodblock-style) window border has light
+    # gaps, so the window leaks into same-colored margins and the component
+    # becomes oversized. Eroding the mask first breaks the thin leaks;
+    # dilate the winning component back before filling.
+    for thr, rb in ((210, 30), (222, 22)):
+        comps = _components(a, thr, rb, erode=5)
+        for size, x0, x1, y0, y1, touches, label_id in comps:
+            if not touches and size > 0.05 * a.shape[0] * a.shape[1] and not _oversized(x0, x1, y0, y1, a.shape):
+                mask = (a.min(axis=2) > thr) & ((a[:, :, 0] - a[:, :, 2]) < rb)
+                mask = ndimage.binary_erosion(mask, iterations=5)
+                lab, _ = ndimage.label(mask)
+                comp = ndimage.binary_dilation(lab == label_id, iterations=5)
+                filled = ndimage.binary_fill_holes(comp)
+                ys, xs = np.where(filled)
+                return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()), filled
     # Fallback: search inside a central crop (cream windows that merge
     # with the outer background in the full image separate here).
     H, W = a.shape[:2]
